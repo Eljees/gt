@@ -1,4 +1,4 @@
-package clone
+package sshalias
 
 import (
 	"bufio"
@@ -7,18 +7,18 @@ import (
 	"strings"
 )
 
-// SSHHostEntry represents a single 'Host <alias>' block from ~/.ssh/config.
-type SSHHostEntry struct {
+// HostEntry represents a single 'Host <alias>' block from ~/.ssh/config.
+type HostEntry struct {
 	Alias    string
 	Hostname string
 	Identity string
 }
 
-// SSHConfigPath is the path to the user's SSH client config. Tests may
-// override it; an empty value disables the lookup.
-var SSHConfigPath = defaultSSHConfigPath()
+// ConfigPath is the path to the user's SSH client config, empty where there is
+// no home directory. Tests point it at a file of their own.
+var ConfigPath = defaultConfigPath()
 
-func defaultSSHConfigPath() string {
+func defaultConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
@@ -26,15 +26,15 @@ func defaultSSHConfigPath() string {
 	return filepath.Join(home, ".ssh", "config")
 }
 
-// findSSHAliasesFor scans SSHConfigPath and returns Host blocks whose
+// ConfiguredFor scans ConfigPath and returns Host blocks whose
 // resolved Hostname matches target (case-insensitive). Wildcard Host
 // patterns and Match/Include directives are ignored.
-func findSSHAliasesFor(target string) ([]SSHHostEntry, error) {
-	if SSHConfigPath == "" {
+func ConfiguredFor(target string) ([]HostEntry, error) {
+	if ConfigPath == "" {
 		return nil, nil
 	}
 	// #nosec G304 -- reads the user's ~/.ssh/config, at a path gt does not take from input.
-	f, err := os.Open(SSHConfigPath)
+	f, err := os.Open(ConfigPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -44,9 +44,9 @@ func findSSHAliasesFor(target string) ([]SSHHostEntry, error) {
 	defer func() { _ = f.Close() }()
 
 	var (
-		entries []SSHHostEntry
+		entries []HostEntry
 		current []string
-		entry   SSHHostEntry
+		entry   HostEntry
 		inBlock bool
 	)
 	flush := func() {
@@ -64,7 +64,7 @@ func findSSHAliasesFor(target string) ([]SSHHostEntry, error) {
 			if !strings.EqualFold(resolved, target) {
 				continue
 			}
-			entries = append(entries, SSHHostEntry{
+			entries = append(entries, HostEntry{
 				Alias:    alias,
 				Hostname: resolved,
 				Identity: entry.Identity,
@@ -72,7 +72,7 @@ func findSSHAliasesFor(target string) ([]SSHHostEntry, error) {
 		}
 		inBlock = false
 		current = nil
-		entry = SSHHostEntry{}
+		entry = HostEntry{}
 	}
 
 	scanner := bufio.NewScanner(f)

@@ -1,6 +1,7 @@
 package setauth
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,11 +36,11 @@ func (p Profile) Empty() bool {
 // ResolveProfile picks the profile for a repository.
 //
 // Precedence: --no-profile, then an explicit --profile name, then the first
-// configured profile whose match patterns accept repoURL. Anything else
-// resolves to the empty profile. There is deliberately no prompt: set-auth
+// configured profile whose match patterns accept repoURL, as it is or with an SSH
+// alias replaced by its host. Anything else resolves to the empty profile. There is deliberately no prompt: set-auth
 // runs from clone hooks and CI, where a question is a hang, and the config
 // already holds the answer.
-func ResolveProfile(profiles []config.Profile, repoURL, explicit string, noProfile bool) (Profile, error) {
+func ResolveProfile(ctx context.Context, profiles []config.Profile, ssh config.SSH, repoURL, explicit string, noProfile bool) (Profile, error) {
 	if noProfile {
 		return Profile{}, nil
 	}
@@ -55,11 +56,14 @@ func ResolveProfile(profiles []config.Profile, repoURL, explicit string, noProfi
 		}
 		return Profile{}, fmt.Errorf("unknown profile %q", explicit)
 	}
+	matches := setup.Matcher(ctx, ssh, repoURL)
 	for _, p := range profiles {
-		for _, pattern := range p.Match {
-			if setup.MatchURL(pattern, repoURL) {
-				return resolve(p)
-			}
+		ok, err := matches(p.Match)
+		if err != nil {
+			return Profile{}, err
+		}
+		if ok {
+			return resolve(p)
 		}
 	}
 	return Profile{}, nil

@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/pedromvgomes/gt/v5/internal/config"
 	"github.com/pedromvgomes/gt/v5/internal/git"
 	"github.com/pedromvgomes/gt/v5/internal/shellinit"
+	"github.com/pedromvgomes/gt/v5/internal/sshalias"
 	"go.vipengele.org/cli/spec"
 )
 
@@ -426,15 +429,16 @@ type SelectOptions struct {
 
 // Select returns the templates that should run for repoURL, in the order they
 // will execute. With Names set, exactly those templates run (errors on unknown
-// names). Otherwise, every template whose match patterns match repoURL is
+// names). Otherwise, every template whose match patterns match repoURL, as it is
+// or with an SSH alias replaced by the host it stands for, is
 // returned in config-file order.
-func Select(s config.Setup, repoURL string, opts SelectOptions) ([]config.Template, error) {
+func Select(ctx context.Context, cfg config.Config, repoURL string, opts SelectOptions) ([]config.Template, error) {
 	if opts.NoSetup {
 		return nil, nil
 	}
 	if len(opts.Names) > 0 {
-		byName := make(map[string]config.Template, len(s.Templates))
-		for _, t := range s.Templates {
+		byName := make(map[string]config.Template, len(cfg.Setup.Templates))
+		for _, t := range cfg.Setup.Templates {
 			byName[t.Name] = t
 		}
 		out := make([]config.Template, 0, len(opts.Names))
@@ -447,22 +451,39 @@ func Select(s config.Setup, repoURL string, opts SelectOptions) ([]config.Templa
 		}
 		return out, nil
 	}
+	matches := Matcher(ctx, cfg.SSH, repoURL)
 	var out []config.Template
-	for _, t := range s.Templates {
-		if matchTemplate(t, repoURL) {
+	for _, t := range cfg.Setup.Templates {
+		ok, err := matches(t.Match)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			out = append(out, t)
 		}
 	}
 	return out, nil
 }
 
-func matchTemplate(t config.Template, repoURL string) bool {
-	for _, pattern := range t.Match {
-		if MatchURL(pattern, repoURL) {
-			return true
+// Matcher returns the test of whether one of some patterns matches repoURL or,
+// where its host is an SSH alias, the same URL with the host that stands for. The
+// alias is looked up once, and only when the answer depends on it, so that a
+// pattern for the URL as it is needs no working ssh.
+func Matcher(ctx context.Context, ssh config.SSH, repoURL string) func(patterns []string) (bool, error) {
+	resolve := sync.OnceValues(func() ([]string, error) { return sshalias.URLs(ctx, ssh, repoURL) })
+	return func(patterns []string) (bool, error) {
+		if matchAny(patterns, repoURL) || len(patterns) == 0 {
+			return len(patterns) > 0, nil
 		}
+		urls, err := resolve()
+		return matchAny(patterns, urls...), err
 	}
-	return false
+}
+
+func matchAny(patterns []string, urls ...string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		return slices.ContainsFunc(urls, func(u string) bool { return MatchURL(pattern, u) })
+	})
 }
 
 // MatchURL applies a glob pattern to repoURL as a substring match. `*` matches

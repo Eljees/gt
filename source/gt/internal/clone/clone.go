@@ -16,6 +16,7 @@ import (
 	"github.com/pedromvgomes/gt/v5/internal/scratch"
 	"github.com/pedromvgomes/gt/v5/internal/setauth"
 	"github.com/pedromvgomes/gt/v5/internal/setup"
+	"github.com/pedromvgomes/gt/v5/internal/sshalias"
 	"go.vipengele.org/cli/spec"
 )
 
@@ -41,7 +42,7 @@ type Options struct {
 // disk. Cloning is not idempotent: a name validated only at the post-clone auth
 // step fails with the folder already created, and the obvious retry then dies
 // on "folder already exists" instead of repeating the real error.
-func checkProfileSelection(cfg config.Config, opts Options) error {
+func checkProfileSelection(ctx context.Context, cfg config.Config, opts Options) error {
 	selected := strings.TrimSpace(opts.Profile)
 	if opts.NoSetupAuth && (selected != "" || opts.NoProfile) {
 		return errors.New("--profile and --no-profile need the post-clone auth step; drop --no-setup-auth")
@@ -49,7 +50,19 @@ func checkProfileSelection(cfg config.Config, opts Options) error {
 	if selected == "" {
 		return nil
 	}
-	_, err := setauth.ResolveProfile(cfg.Profiles, "", selected, opts.NoProfile)
+	_, err := setauth.ResolveProfile(ctx, cfg.Profiles, cfg.SSH, "", selected, opts.NoProfile)
+	return err
+}
+
+// checkMatch rejects, for the same reason, a URL that the profiles or the
+// templates cannot be matched against.
+func checkMatch(ctx context.Context, cfg config.Config, repoURL string, opts Options) error {
+	if !opts.NoSetupAuth {
+		if _, err := setauth.ResolveProfile(ctx, cfg.Profiles, cfg.SSH, repoURL, strings.TrimSpace(opts.Profile), opts.NoProfile); err != nil {
+			return err
+		}
+	}
+	_, err := setup.Select(ctx, cfg, repoURL, setup.SelectOptions{NoSetup: opts.NoSetup, Names: opts.SetupNames})
 	return err
 }
 
@@ -60,11 +73,14 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 	if opts.ForceSSH && opts.NoSSH {
 		return errors.New("--ssh and --no-ssh are mutually exclusive")
 	}
-	if err := checkProfileSelection(cfg, opts); err != nil {
+	if err := checkProfileSelection(ctx, cfg, opts); err != nil {
 		return err
 	}
 	repoURL, err := ResolveRepoURL(inv, cfg, opts)
 	if err != nil {
+		return err
+	}
+	if err := checkMatch(ctx, cfg, repoURL, opts); err != nil {
 		return err
 	}
 	folder := opts.Folder
@@ -190,6 +206,7 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 			CWD:        folder,
 			User:       opts.User,
 			Profiles:   cfg.Profiles,
+			SSH:        cfg.SSH,
 			RepoURL:    repoURL,
 			Profile:    opts.Profile,
 			NoProfile:  opts.NoProfile,
@@ -207,7 +224,7 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 		// The repository's own committed .gt.yaml, now checked out in the
 		// default-branch worktree, joins the plan and makes it untrusted; an
 		// explicit --setup subset selects from the global config only.
-		plan, err := setup.BarePlan(cfg.Setup, rcontext, setup.SelectOptions{Names: opts.SetupNames})
+		plan, err := setup.BarePlan(ctx, cfg, rcontext, setup.SelectOptions{Names: opts.SetupNames})
 		if err != nil {
 			return err
 		}
@@ -245,7 +262,7 @@ func ResolveRepoURL(inv *spec.Invocation, cfg config.Config, opts Options) (stri
 	}
 
 	if host, owner, repo, ok := ParseSSHURL(opts.RepoURL); ok {
-		canonical := CanonicalHost(cfg.SSH, host)
+		canonical := sshalias.CanonicalHost(cfg.SSH, host)
 		alias, err := ResolveAlias(inv, cfg.SSH, canonical, opts.User)
 		if err != nil {
 			return "", err
@@ -300,25 +317,6 @@ func ParseSSHURL(raw string) (host, owner, repo string, ok bool) {
 		return "", "", "", false
 	}
 	return host, parts[0], parts[1], true
-}
-
-// CanonicalHost reverses the alias maps so a URL like git@github-personal:...
-// resolves back to its canonical host (e.g. github.com) for the next lookup.
-// Returns the input host unchanged if no mapping points to it.
-func CanonicalHost(ssh config.SSH, host string) string {
-	for h, alias := range ssh.HostAliases {
-		if alias == host {
-			return h
-		}
-	}
-	for _, hosts := range ssh.UserAliases {
-		for h, alias := range hosts {
-			if alias == host {
-				return h
-			}
-		}
-	}
-	return host
 }
 
 // HTTPToSSH converts an HTTPS repo URL into its SSH equivalent using a fixed
@@ -416,16 +414,16 @@ func ResolveAlias(inv *spec.Invocation, ssh config.SSH, host, user string) (stri
 		}
 		return resolveFromSSHConfig(inv, host)
 	case 1:
-		return ssh.UserAliases[users[0]][host], nil
+		return strings.TrimSpace(ssh.UserAliases[users[0]][host]), nil
 	default:
 		return promptForUserAlias(inv, ssh.UserAliases, host, users)
 	}
 }
 
 func resolveFromSSHConfig(inv *spec.Invocation, host string) (string, error) {
-	entries, err := findSSHAliasesFor(host)
+	entries, err := sshalias.ConfiguredFor(host)
 	if err != nil {
-		inv.Warning("could not read %s: %v", SSHConfigPath, err)
+		inv.Warning("could not read %s: %v", sshalias.ConfigPath, err)
 		return host, nil
 	}
 	if len(entries) == 0 {
@@ -442,7 +440,7 @@ func resolveFromSSHConfig(inv *spec.Invocation, host string) (string, error) {
 	return promptForSSHConfigAlias(inv, host, entries)
 }
 
-func promptForSSHConfigAlias(inv *spec.Invocation, host string, entries []SSHHostEntry) (string, error) {
+func promptForSSHConfigAlias(inv *spec.Invocation, host string, entries []sshalias.HostEntry) (string, error) {
 	_, _ = fmt.Fprintf(inv.Env.Stdout, "No gt alias configured for host %q.\n", host)
 	_, _ = fmt.Fprintf(inv.Env.Stdout, "Found these SSH aliases in ~/.ssh/config:\n")
 	for i, e := range entries {
@@ -486,7 +484,7 @@ func promptForUserAlias(inv *spec.Invocation, userAliases map[string]map[string]
 	if err != nil || n < 1 || n > len(users) {
 		return "", fmt.Errorf("invalid choice %q", answer)
 	}
-	return userAliases[users[n-1]][host], nil
+	return strings.TrimSpace(userAliases[users[n-1]][host]), nil
 }
 
 func DeriveFolder(raw string) (string, error) {
