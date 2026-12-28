@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -755,6 +757,58 @@ func TestSkippedStageDoesNotSkipTheStagesAfterIt(t *testing.T) {
 			}
 			if job.If != tc.want {
 				t.Errorf("if = %q\nwant %q", job.If, tc.want)
+			}
+		})
+	}
+}
+
+// A gate that passes when no stage ran attests a tree nobody tested. Every stage
+// needs a preflight that ran, so a skipped one leaves nothing that did. In CI a
+// tree that was validated already runs nothing on purpose.
+func TestGateFailsWhenNoStageRan(t *testing.T) {
+	without := repospec.Default()
+	without.Pipeline.CI.Stages = []string{"build", "test"}
+	without.Pipeline.CD.Stages = []string{"publish", "deploy"}
+
+	for _, tc := range []struct {
+		name, file, gate, want string
+		spec                   repospec.Spec
+	}{
+		{"ci", ".github/workflows/ci-orchestration.yml", "ci-gate", "needs.preflight.result != 'success' && needs.attest.outputs.validated != 'true'", repospec.Default()},
+		{"cd", ".github/workflows/cd-orchestration.yml", "cd-gate", "needs.preflight.result != 'success'", repospec.Default()},
+		{"ci without preflight", ".github/workflows/ci-orchestration.yml", "ci-gate", "", without},
+		{"cd without preflight", ".github/workflows/cd-orchestration.yml", "cd-gate", "", without},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wf struct {
+				Jobs map[string]struct {
+					Steps []struct {
+						Run string `yaml:"run"`
+					} `yaml:"steps"`
+				} `yaml:"jobs"`
+			}
+			if err := yaml.Unmarshal(pipelineFiles(t, tc.spec)[tc.file], &wf); err != nil {
+				t.Fatal(err)
+			}
+			// The first step, so that it stops the job before the tree is attested.
+			script := wf.Jobs[tc.gate].Steps[0].Run
+			if tc.want == "" {
+				if strings.Contains(script, "no stage ran") {
+					t.Errorf("the gate asks for a preflight the spec leaves out:\n%s", script)
+				}
+				return
+			}
+			expr := "${{ " + tc.want + " }}"
+			if !strings.Contains(script, expr) {
+				t.Fatalf("the gate does not ask %s:\n%s", expr, script)
+			}
+			for nothingRan, wantFail := range map[string]bool{"true": true, "false": false} {
+				run := regexp.MustCompile(`\$\{\{.*?\}\}`).ReplaceAllString(strings.ReplaceAll(script, expr, nothingRan), "false")
+				cmd := exec.Command("bash", "-c", run)
+				cmd.Env = append(os.Environ(), "RESULTS=[]")
+				if out, err := cmd.CombinedOutput(); (err != nil) != wantFail {
+					t.Errorf("nothing ran = %s: error = %v, want one: %v\n%s", nothingRan, err, wantFail, out)
+				}
 			}
 		})
 	}

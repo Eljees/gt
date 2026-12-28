@@ -2,6 +2,7 @@ package repogov
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -344,6 +345,21 @@ func buildLyditeClearanceData(in Input) lyditeClearanceData {
 	}
 }
 
+// nothingRan is the condition a gate fails on although no job did: preflight did
+// not run, and every stage with it (afterSkipGuard), while the pipeline was meant
+// to, which guard says. A repository's own `if:` on its preflight job does that.
+// It is empty without a preflight stage. Any other skip passes the gate.
+func nothingRan(stages []string, guard string) string {
+	if !slices.Contains(stages, repospec.StagePreflight) {
+		return ""
+	}
+	conds := []string{"needs.preflight.result != 'success'"}
+	if guard != "" {
+		conds = append(conds, guard)
+	}
+	return strings.Join(conds, " && ")
+}
+
 // ciData is the ci-orchestration template input.
 type ciData struct {
 	Branch          string
@@ -357,6 +373,7 @@ type ciData struct {
 	SkipGuard       string
 	CIStages        []stageJob
 	GateNeeds       string
+	NothingRan      string
 	LyditeNeeds     string
 
 	AttestWorkflowRef              string
@@ -371,6 +388,7 @@ type cdData struct {
 	CDStages          []stageJob
 	CDTags            []string
 	GateNeeds         string
+	NothingRan        string
 	AttestWorkflowRef string
 }
 
@@ -404,6 +422,7 @@ func buildCIData(in Input, shared templateData) (ciData, error) {
 		SkipGuard:       attestGuard,
 		CIStages:        stages,
 		GateNeeds:       gateNeeds("attest", stages, fixed...),
+		NothingRan:      nothingRan(in.Spec.Pipeline.CI.Stages, attestGuard),
 		LyditeNeeds:     strings.Join(lyditeNeeds, ", "),
 
 		AttestWorkflowRef:              workflowRef("attest.yml", major, in.RepoOwner, in.RepoName),
@@ -428,6 +447,7 @@ func buildCDData(in Input, shared templateData) (cdData, error) {
 		CDStages:          stages,
 		CDTags:            in.Spec.Pipeline.CD.Tags,
 		GateNeeds:         gateNeeds(root, stages),
+		NothingRan:        nothingRan(in.Spec.Pipeline.CD.Stages, ""),
 		AttestWorkflowRef: workflowRef("attest.yml", major, in.RepoOwner, in.RepoName),
 	}, nil
 }
