@@ -114,6 +114,10 @@ func printFleetResults(inv *spec.Invocation, results []repogov.FleetResult, appl
 			}
 			_, _ = fmt.Fprintf(inv.Env.Stdout, "  %-40s %s\n", r.Repo, detail)
 		}
+		// Outside the switch: a sync can fail after its branch is pushed.
+		if r.Upgrade != "" {
+			warnUpgrade(inv, r.Repo+": "+r.Upgrade)
+		}
 	}
 
 	if drifted == 0 && failed == 0 {

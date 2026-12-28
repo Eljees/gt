@@ -252,6 +252,24 @@ func refuseDowngrade(specVersion, running string) error {
 		MajorTag(specVersion), MajorTag(running), repospec.FileName)
 }
 
+// MajorUpgradeNotice says what to read before a sync that moves a repository to a
+// later gt major, and is empty for any other sync. A major may change what a
+// repository's own stage files mean, and gt never edits those.
+func MajorUpgradeNotice(specVersion, running string) string {
+	from, ok := majorNumber(specVersion)
+	if !ok {
+		return ""
+	}
+	to, ok := majorNumber(running)
+	if !ok || to <= from {
+		return ""
+	}
+	return fmt.Sprintf(
+		"This moves the repository from gt v%d to v%d, which can change what its own ci-* and cd-* "+
+			"files mean. gt never edits those: make the changes listed in "+
+			"https://github.com/pedromvgomes/gt#upgrading-across-a-major on the default branch first.", from, to)
+}
+
 func majorNumber(version string) (int, bool) {
 	tag := strings.TrimPrefix(MajorTag(version), "v")
 	n, err := strconv.Atoi(tag)

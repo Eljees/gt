@@ -96,8 +96,8 @@ func TestDisabledStageCollapsesOutOfDependencies(t *testing.T) {
 				t.Errorf("%s needs %q, which is not a job in this workflow", name, n)
 			}
 		}
-		// With no preflight there is nothing to emit run-<stage>, so gating on
-		// it would be a condition that can never be true.
+		// With no preflight there is no result to succeed, so gating on it would
+		// be a condition that never holds.
 		if strings.Contains(job.If, "needs.preflight") {
 			t.Errorf("%s gates on preflight output but preflight is not enabled: %s", name, job.If)
 		}
@@ -725,6 +725,69 @@ func TestLyditeSurvivesASkippedDependency(t *testing.T) {
 	}
 }
 
+// Each run-<stage> output decides its own stage and no other. A condition with
+// no status-check function gets an implicit success(), which a skipped job in
+// needs: makes false, so skipping build would silently skip test as well and
+// the gate would pass. A failed or cancelled dependency still has to stop the
+// stages after it.
+func TestSkippedStageDoesNotSkipTheStagesAfterIt(t *testing.T) {
+	const (
+		ci = ".github/workflows/ci-orchestration.yml"
+		cd = ".github/workflows/cd-orchestration.yml"
+
+		status = "!cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && needs.preflight.result == 'success'"
+		attest = " && needs.attest.outputs.validated != 'true'"
+	)
+	files := pipelineFiles(t, repospec.Default())
+
+	for _, tc := range []struct{ file, stage, want string }{
+		{ci, "build", status + attest + " && needs.preflight.outputs.run-build != 'false'"},
+		{ci, "test", status + attest + " && needs.preflight.outputs.run-test != 'false'"},
+		{ci, "end2end", status + attest + " && needs.preflight.outputs.run-end2end != 'false'"},
+		{cd, "publish", status + " && needs.preflight.outputs.run-publish != 'false'"},
+		{cd, "deploy", status + " && needs.preflight.outputs.run-deploy != 'false'"},
+		{cd, "verify", status + " && needs.preflight.outputs.run-verify != 'false'"},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			job, ok := workflowJobs(t, files[tc.file])[tc.stage]
+			if !ok {
+				t.Fatalf("no %s job in %s", tc.stage, tc.file)
+			}
+			if job.If != tc.want {
+				t.Errorf("if = %q\nwant %q", job.If, tc.want)
+			}
+		})
+	}
+}
+
+// A cancelled stage skips the one after it, so a stage further down sees the
+// cancellation only if it needs the cancelled stage itself, and a stage reads
+// preflight's outputs only if it needs preflight. Losing an edge here would let
+// verify run after a cancelled publish, or deploy ignore run-deploy.
+func TestStagesNeedEveryStageThatCanStopThem(t *testing.T) {
+	const (
+		ci = ".github/workflows/ci-orchestration.yml"
+		cd = ".github/workflows/cd-orchestration.yml"
+	)
+	files := pipelineFiles(t, repospec.Default())
+
+	for _, tc := range []struct {
+		file, stage string
+		want        []string
+	}{
+		{ci, "build", []string{"attest", "preflight"}},
+		{ci, "test", []string{"attest", "build", "preflight"}},
+		{ci, "end2end", []string{"attest", "build", "preflight"}},
+		{cd, "publish", []string{"verify-attestation", "preflight"}},
+		{cd, "deploy", []string{"verify-attestation", "publish", "preflight"}},
+		{cd, "verify", []string{"verify-attestation", "deploy", "publish", "preflight"}},
+	} {
+		if got := workflowJobs(t, files[tc.file])[tc.stage].Needs; !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s needs = %v, want %v", tc.stage, got, tc.want)
+		}
+	}
+}
+
 // With CI disabled nothing renders ci-orchestration.yml, so requiring the gate
 // context would block every PR on a check that can never report.
 func TestBranchProtectionOnlyRequiresTheGateWhenCIIsEnabled(t *testing.T) {
@@ -797,6 +860,28 @@ func TestSyncAllowsUpgrade(t *testing.T) {
 	opts.GTVersion = "v1.0.0"
 	if _, _, err := repogov.Sync(opts); err != nil {
 		t.Fatalf("Sync() error = %v, want an upgrade to be permitted", err)
+	}
+}
+
+// A major can change what a repository's own stage files mean, and gt never
+// edits those, so whoever syncs has to be told before it lands.
+func TestMajorUpgradeNotice(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		notice   bool
+	}{
+		{"5.2.1", "6.0.0", true},
+		{"v4.0.0", "v6.1.0", true},
+		{"5.0.0", "5.2.1", false},
+		{"6.0.0", "5.2.1", false},
+		{"", "6.0.0", false},
+		{"5.2.1", "dev", false},
+		{"dev", "6.0.0", false},
+	} {
+		got := repogov.MajorUpgradeNotice(tc.from, tc.to)
+		if (got != "") != tc.notice {
+			t.Errorf("MajorUpgradeNotice(%q, %q) = %q, want a notice: %t", tc.from, tc.to, got, tc.notice)
+		}
 	}
 }
 
@@ -1086,8 +1171,8 @@ func TestIndependentStageDropsSiblingDependenciesButNotPreflight(t *testing.T) {
 		t.Errorf("end2end needs = %v, want %v", e2e.Needs, want)
 	}
 
-	// preflight must survive, or the gating condition references the outputs
-	// of a job this one does not wait for and is never true.
+	// preflight must survive: outside this job's needs its result is empty, so
+	// the gating condition never holds.
 	if !strings.Contains(e2e.If, "needs.preflight.outputs.run-end2end") {
 		t.Errorf("end2end lost its preflight gate; if = %q", e2e.If)
 	}

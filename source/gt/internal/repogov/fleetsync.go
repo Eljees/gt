@@ -3,6 +3,7 @@ package repogov
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,9 @@ type FleetResult struct {
 	Drifted  []Result
 	// PR is the URL of a PR opened by a sync run, when one was opened.
 	PR string
+	// Upgrade is the MajorUpgradeNotice for this repository, empty when the
+	// sync crosses no major.
+	Upgrade string
 	// Err records a per-repo failure. The sweep continues past it: one
 	// inaccessible repo must not hide the state of the other nine.
 	Err error
@@ -90,17 +94,15 @@ func sweepOne(ctx context.Context, gh GH, runner git.Runner, repo string, opts F
 		return res
 	}
 	res.Drifted = Drifted(report.Results)
+	if len(res.Drifted) > 0 {
+		res.Upgrade = MajorUpgradeNotice(report.Spec.GTVersion, opts.GTVersion)
+	}
 
 	if !opts.Apply || len(res.Drifted) == 0 {
 		return res
 	}
 
-	url, err := applyAndPropose(ctx, gh, runner, dir, repo, govOpts, opts.Branch)
-	if err != nil {
-		res.Err = err
-		return res
-	}
-	res.PR = url
+	res.PR, res.Err = applyAndPropose(ctx, gh, runner, dir, repo, govOpts, opts.Branch, res.Upgrade)
 	return res
 }
 
@@ -141,7 +143,7 @@ func ensureClone(ctx context.Context, runner git.Runner, repo, cacheDir string) 
 
 // applyAndPropose syncs the working tree and opens (or updates) a PR.
 func applyAndPropose(
-	ctx context.Context, gh GH, runner git.Runner, dir, repo string, govOpts Options, branch string,
+	ctx context.Context, gh GH, runner git.Runner, dir, repo string, govOpts Options, branch, notice string,
 ) (string, error) {
 	if _, _, err := Sync(govOpts); err != nil {
 		return "", err
@@ -169,19 +171,33 @@ func applyAndPropose(
 		return "", fmt.Errorf("push %s: %w", branch, err)
 	}
 
-	existing, err := gh.Run(ctx, "pr", "list", "--repo", repo,
-		"--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url")
+	body := "Automated `gt repo fleet sync`, run locally because it updates files " +
+		"under `.github/workflows/` that `GITHUB_TOKEN` cannot write."
+	if notice != "" {
+		body += "\n\n" + notice
+	}
+
+	// head= names the owner, so GitHub leaves out a fork's pull request from a
+	// branch of the same name, which anyone can open. `gh pr list --head` takes
+	// the branch name alone.
+	owner, _, _ := strings.Cut(repo, "/")
+	existing, err := gh.Run(ctx, "api",
+		"repos/"+repo+"/pulls?state=open&head="+url.QueryEscape(owner+":"+branch), "--jq", ".[0].html_url // empty")
 	if err == nil {
-		if url := strings.TrimSpace(string(existing)); url != "" {
-			return url, nil
+		if pr := strings.TrimSpace(string(existing)); pr != "" {
+			if notice != "" {
+				if _, err := gh.Run(ctx, "pr", "edit", pr, "--body", body); err != nil {
+					return pr, fmt.Errorf("%s was updated, but its description does not say that it crosses a major: %w", pr, err)
+				}
+			}
+			return pr, nil
 		}
 	}
 
 	created, err := gh.Run(ctx, "pr", "create", "--repo", repo,
 		"--head", branch,
 		"--title", "chore(gt): sync repository governance",
-		"--body", "Automated `gt repo fleet sync`, run locally because it updates files "+
-			"under `.github/workflows/` that `GITHUB_TOKEN` cannot write.")
+		"--body", body)
 	if err != nil {
 		return "", fmt.Errorf("open PR for %s: %w", repo, err)
 	}

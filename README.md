@@ -381,7 +381,15 @@ deployment go.
 
 `ci-preflight` decides what runs: emit `run-build`, `run-test` or `run-end2end`
 as `"false"` to skip a stage. The stub emits nothing, so everything runs until
-you say otherwise. A skipped stage passes the gate.
+you say otherwise. A skipped stage passes the gate. `cd-preflight` does the same
+for `run-publish`, `run-deploy` and `run-verify`.
+
+Each output decides its own stage and no other. Skipping a stage does not skip
+the stages after it, so a stage can run without the artefacts of a skipped
+predecessor: `run-build=false` on its own still runs `test`, and
+`run-publish=false` still runs `deploy`. To stop those too, emit `"false"` for
+each of them. A stage that fails or is cancelled does stop the stages after it,
+and so does a preflight that did not run.
 
 The `lydite` job forwards entirely to lydite's own reusable pipeline —
 referral, scan, test and publish, orchestrated as one in
@@ -509,6 +517,24 @@ automation. Three consequences, all handled the same way:
 In each case the in-repo job does what its token allows, and the rest escalates
 to a local `gt repo fleet …` run using your own credentials. No long-lived
 token is stored anywhere.
+
+### Upgrading across a major
+
+A major can change what your own `ci-*` and `cd-*` files mean, and gt never
+edits those. `gt repo sync` and `gt repo fleet check|sync` warn about every
+repository they move to a later major, and the pull request of a fleet sync says
+so too.
+
+Merge these changes to the default branch **before** the sync. They are safe
+there under the older major, and a commit pushed to gt's sync branch is lost the
+next time a sync replaces it:
+
+- **To v6.** Each preflight output skips only its own stage, so emit `"false"`
+  for every stage that must not run without a skipped one:
+  - `run-publish=false` leaves `deploy` and `verify` running, so a delivery held
+    back with it alone deploys something that was never published.
+  - `run-deploy=false` leaves `verify` running.
+  - `run-build=false` leaves `test` and `end2end` running.
 
 ### Getting started
 

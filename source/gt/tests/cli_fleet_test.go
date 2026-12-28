@@ -77,6 +77,9 @@ func (f fakeFleetGit) Run(_ context.Context, _ string, args ...string) (git.Resu
 	return git.Result{}, nil
 }
 
+// driftPRLookup is how a sync asks for o/drift's own open sync pull request.
+const driftPRLookup = "api repos/o/drift/pulls?state=open&head=o%3Agt%2Frepo-sync"
+
 const workflowPRList = `[{"number":7,"title":"bump actions/checkout from 4.1.0 to 4.2.0",` +
 	`"files":[{"path":".github/workflows/ci.yml"}],"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false}]`
 
@@ -175,6 +178,8 @@ func TestFleetCheckFailsWhenARepoCannotBeSwept(t *testing.T) {
 type fleetCloneGit struct {
 	fakeFleetGit
 	governed map[string]bool
+	// version is the gt_version an unsynced repository records, if any.
+	version string
 }
 
 func (f fleetCloneGit) Run(ctx context.Context, dir string, args ...string) (git.Result, error) {
@@ -190,17 +195,24 @@ func (f fleetCloneGit) Run(ctx context.Context, dir string, args ...string) (git
 		if err := os.MkdirAll(filepath.Join(clone, ".git"), 0o755); err != nil {
 			return res, err
 		}
-		if err := os.WriteFile(filepath.Join(clone, repospec.FileName), []byte("{}\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(clone, repospec.FileName), []byte(f.spec()), 0o600); err != nil {
 			return res, err
 		}
 		if synced {
 			owner, name, _ := strings.Cut(repo, "/")
-			if _, _, err := repogov.Sync(repogov.Options{WorkDir: clone, RepoOwner: owner, RepoName: name}); err != nil {
+			if _, _, err := repogov.Sync(repogov.Options{WorkDir: clone, RepoOwner: owner, RepoName: name, GTVersion: f.version}); err != nil {
 				return res, err
 			}
 		}
 	}
 	return res, nil
+}
+
+func (f fleetCloneGit) spec() string {
+	if f.version == "" {
+		return "{}\n"
+	}
+	return "gt_version: " + f.version + "\n"
 }
 
 // runFleetLoud runs without --quiet so Info, Success and Warning reach stderr.
@@ -296,7 +308,7 @@ func TestFleetCheckReportsDriftWithoutCountingItAsASweepFailure(t *testing.T) {
 
 func TestFleetSyncOpensPRsWithoutSuggestingASyncOrFailing(t *testing.T) {
 	gh := fleetRepoListGH("o/drift")
-	gh.responses["pr list --repo o/drift"] = "https://github.com/o/drift/pull/1\n"
+	gh.responses[driftPRLookup] = "https://github.com/o/drift/pull/1\n"
 	deps := gtcli.Deps{GH: gh, Git: fleetCloneGit{governed: map[string]bool{"o/drift": false}}}
 
 	got := runFleetLoud(t, deps, "repo", "fleet", "sync", "--owner", "o", "--cache-dir", t.TempDir())
@@ -306,6 +318,123 @@ func TestFleetSyncOpensPRsWithoutSuggestingASyncOrFailing(t *testing.T) {
 	}
 	assertContains(t, "stdout", got.stdout, "-> https://github.com/o/drift/pull/1")
 	assertOmits(t, "stderr", got.stderr, "need changes", "Fleet is compliant.")
+}
+
+func TestFleetSweepWarnsAboutEachRepositoryCrossingAMajor(t *testing.T) {
+	for recorded, want := range map[string]bool{"5.2.1": true, "6.0.0": false} {
+		for _, sub := range []string{"check", "sync"} {
+			gh := fleetRepoListGH("o/drift")
+			gh.responses[driftPRLookup] = "https://github.com/o/drift/pull/1\n"
+			gh.responses["pr edit"] = ""
+			deps := gtcli.Deps{Version: "6.1.0", GH: gh,
+				Git: fleetCloneGit{governed: map[string]bool{"o/drift": false}, version: recorded}}
+
+			got := runFleetLoud(t, deps, "repo", "fleet", sub, "--owner", "o", "--cache-dir", t.TempDir())
+
+			assertContains(t, "stdout", got.stdout, "file(s) to change")
+			if warned := strings.Contains(got.stderr, "o/drift: This moves the repository from gt v5 to v6"); warned != want {
+				t.Errorf("%s from %s: warned = %t, want %t; stderr = %q", sub, recorded, warned, want, got.stderr)
+			}
+		}
+	}
+}
+
+func TestFleetSyncPutsTheMajorUpgradeNoticeInThePullRequest(t *testing.T) {
+	const (
+		notice = "from gt v5 to v6"
+		url    = "https://github.com/o/drift/pull/1"
+	)
+	refused := errors.New("refused")
+	for _, tc := range []struct {
+		name, recorded, open, call string
+		err                        error
+		told, warned               bool
+	}{
+		{name: "new", recorded: "5.2.1", call: "pr create", told: true, warned: true},
+		{name: "already open", recorded: "5.2.1", open: url, call: "pr edit " + url, told: true, warned: true},
+		{name: "same major", recorded: "6.0.0", call: "pr create"},
+		{name: "same major, already open", recorded: "6.0.0", open: url, call: driftPRLookup},
+		// The branch is pushed by then, so the warning matters more, not less.
+		{name: "create refused", recorded: "5.2.1", call: "pr create", err: refused, told: true, warned: true},
+		{name: "edit refused", recorded: "5.2.1", open: url, call: "pr edit " + url, err: refused, told: true, warned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := fleetRepoListGH("o/drift")
+			gh.responses[driftPRLookup] = tc.open
+			if tc.err != nil {
+				gh.errs = map[string]error{tc.call: tc.err}
+			} else if tc.call != driftPRLookup {
+				gh.responses[tc.call] = url + "\n"
+			}
+			deps := gtcli.Deps{Version: "6.1.0", GH: gh,
+				Git: fleetCloneGit{governed: map[string]bool{"o/drift": false}, version: tc.recorded}}
+
+			got := runFleetLoud(t, deps, "repo", "fleet", "sync", "--owner", "o", "--cache-dir", t.TempDir())
+
+			if failed := got.code != vcli.ExitOK; failed != (tc.err != nil) {
+				t.Errorf("exit = %d; stderr = %q", got.code, got.stderr)
+			}
+			if tc.err != nil && tc.open != "" {
+				assertContains(t, "stderr", got.stderr, url+" was updated")
+			}
+			if told := strings.Contains(strings.Join(gh.calls, "\n"), notice); told != tc.told {
+				t.Errorf("notice in the pull request = %t, want %t: %q", told, tc.told, gh.calls)
+			}
+			if warned := strings.Contains(got.stderr, notice); warned != tc.warned {
+				t.Errorf("warned = %t, want %t; stderr = %q", warned, tc.warned, got.stderr)
+			}
+		})
+	}
+}
+
+// gt's own workflows are called by path, so no rendered file of this repository
+// names a major and an upgrade changes nothing.
+func TestFleetSweepDoesNotWarnWhenNothingChanges(t *testing.T) {
+	const repo = "pedromvgomes/gt"
+	deps := gtcli.Deps{Version: "6.1.0", GH: fleetRepoListGH(repo),
+		Git: fleetCloneGit{governed: map[string]bool{repo: true}, version: "5.2.1"}}
+
+	got := runFleetLoud(t, deps, "repo", "fleet", "check", "--owner", "pedromvgomes", "--cache-dir", t.TempDir())
+
+	assertContains(t, "stderr", got.stderr, "Fleet is compliant.")
+	assertOmits(t, "stderr", got.stderr, "from gt v5 to v6")
+}
+
+// The branch is already pushed when the description cannot be edited, so the
+// result has to name the pull request that was updated.
+func TestFleetSweepNamesThePullRequestItCouldNotDescribe(t *testing.T) {
+	const url = "https://github.com/o/drift/pull/1"
+	gh := &fakeFleetGH{
+		responses: map[string]string{driftPRLookup: url + "\n"},
+		errs:      map[string]error{"pr edit": errors.New("refused")},
+	}
+
+	results := repogov.FleetSweep(context.Background(), gh,
+		fleetCloneGit{governed: map[string]bool{"o/drift": false}, version: "5.2.1"}, []string{"o/drift"},
+		repogov.FleetOptions{CacheDir: t.TempDir(), GTVersion: "6.1.0", Branch: repogov.DefaultFleetBranch, Apply: true})
+
+	if len(results) != 1 || results[0].Err == nil || results[0].PR != url {
+		t.Errorf("results = %+v, want an error and the pull request %s", results, url)
+	}
+}
+
+// A fork can open a pull request from a branch with the sync branch's name, so
+// both lookups have to name the owner of the branch.
+func TestSyncPullRequestLookupsNameTheOwner(t *testing.T) {
+	workflow, err := os.ReadFile("../../../.github/workflows/reusable-sync.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, "reusable-sync.yml", string(workflow), `-f head="${GITHUB_REPOSITORY_OWNER}:${BRANCH}"`)
+	assertOmits(t, "reusable-sync.yml", string(workflow), "gh pr list")
+
+	gh := fleetRepoListGH("o/drift")
+	gh.responses[driftPRLookup] = "https://github.com/o/drift/pull/1\n"
+	runFleetLoud(t, gtcli.Deps{GH: gh, Git: fleetCloneGit{governed: map[string]bool{"o/drift": false}}},
+		"repo", "fleet", "sync", "--owner", "o", "--cache-dir", t.TempDir())
+	if !gh.called(driftPRLookup) || gh.called("pr create") {
+		t.Errorf("calls = %q, want the lookup by owner and no new pull request", gh.calls)
+	}
 }
 
 func TestFleetMergePendingReportsTheScanAndTheCounts(t *testing.T) {
