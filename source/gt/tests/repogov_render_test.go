@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -646,28 +647,46 @@ func TestAutoMergeRenderedWithoutAnAppNeverReadsTheKey(t *testing.T) {
 	}
 }
 
-// Each action in the rendered job is written exactly as the pin manifest holds
-// it, SHA and version comment included, and the job uses exactly the actions it
-// needs: a pin resolved to the wrong action, or stripped of its comment, shows
-// as a difference here.
-func TestAutoMergeActionsComeFromThePinManifest(t *testing.T) {
+// usesRefs is every action a workflow or action file references, as the value
+// and its comment. A tab between them keeps a quoted value that swallowed its
+// comment apart from a real one. Files of the same repository and gt's own reusable workflows
+// are left out, since they are not pinned by SHA.
+func usesRefs(t *testing.T, content []byte) []string {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var refs []string
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		for i, child := range n.Content {
+			walk(child)
+			if n.Kind != yaml.MappingNode || i%2 == 0 || n.Content[i-1].Value != "uses" ||
+				strings.HasPrefix(child.Value, "./") || strings.HasPrefix(child.Value, repogov.Upstream+"/") {
+				continue
+			}
+			refs = append(refs, strings.TrimSpace(child.Value+"\t"+child.LineComment))
+		}
+	}
+	walk(&doc)
+	return refs
+}
+
+// Each action in a managed workflow is written exactly as the pin manifest holds
+// it, SHA and version comment included, and each file uses exactly the actions
+// it needs: a pin resolved to the wrong action, or stripped of its comment,
+// shows as a difference here. Dependabot is kept off these files, so an action
+// that bypasses the manifest would never be bumped.
+func TestManagedWorkflowActionsComeFromThePinManifest(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "internal", "repogov", "templates", "pins", "action.yml"))
 	if err != nil {
 		t.Fatalf("pin manifest not readable: %v", err)
 	}
-	usesRef := func(line string) (action, ref string, ok bool) {
-		_, rest, found := strings.Cut(line, "uses: ")
-		if !found || !strings.Contains(rest, "@") {
-			return "", "", false
-		}
-		rest = strings.TrimSpace(rest)
-		return rest[:strings.Index(rest, "@")], rest, true
-	}
 	manifest := map[string]string{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if action, ref, ok := usesRef(line); ok {
-			manifest[action] = ref
-		}
+	for _, ref := range usesRefs(t, raw) {
+		action, _, _ := strings.Cut(ref, "@")
+		manifest[action] = ref
 	}
 	if len(manifest) != 4 {
 		t.Fatalf("pin manifest holds %d actions, want 4: %v", len(manifest), manifest)
@@ -682,21 +701,38 @@ func TestAutoMergeActionsComeFromThePinManifest(t *testing.T) {
 		{owner, name, []string{"actions/checkout", "actions/create-github-app-token", "actions/setup-go", "step-security/harden-runner"}},
 	}
 	for _, tc := range cases {
-		content := renderAutoMerge(t, func(s *repospec.Spec) { s.GTBotApp = &repospec.GTBotApp{} }, tc.owner, tc.name)
-		var got []string
-		for _, line := range strings.Split(string(content), "\n") {
-			action, ref, ok := usesRef(line)
-			if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
+		spec := repospec.Default()
+		spec.Files = repospec.FileKeys
+		spec.DependabotAutoMerge.Enabled = true
+		spec.GTBotApp = &repospec.GTBotApp{}
+		spec.Pipeline.CI.Enabled, spec.Pipeline.CD.Enabled, spec.Lydite.Enabled = true, true, true
+		in := testInput(spec)
+		in.RepoOwner, in.RepoName = tc.owner, tc.name
+		files, err := repogov.Render(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string][]string{autoMergePath: tc.want, ".github/workflows/ci-orchestration.yml": {"actions/checkout"}}
+		for _, f := range files {
+			if !f.Workflow || f.Mode != repogov.ModeManaged {
 				continue
 			}
-			got = append(got, action)
-			if want := manifest[action]; ref != want {
-				t.Errorf("%s/%s: %q is written as %q, the manifest holds %q", tc.owner, tc.name, action, ref, want)
+			var got []string
+			for _, ref := range usesRefs(t, f.Content) {
+				action, _, _ := strings.Cut(ref, "@")
+				got = append(got, action)
+				if want := manifest[action]; ref != want {
+					t.Errorf("%s/%s: %s writes %q as %q, the manifest holds %q", tc.owner, tc.name, f.Path, action, ref, want)
+				}
 			}
+			sort.Strings(got)
+			if !slices.Equal(got, want[f.Path]) {
+				t.Errorf("%s/%s: %s uses %v, want %v", tc.owner, tc.name, f.Path, got, want[f.Path])
+			}
+			delete(want, f.Path)
 		}
-		sort.Strings(got)
-		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
-			t.Errorf("%s/%s: job uses %v, want %v", tc.owner, tc.name, got, tc.want)
+		if len(want) != 0 {
+			t.Errorf("%s/%s: not rendered as managed workflows: %v", tc.owner, tc.name, want)
 		}
 	}
 }
@@ -729,54 +765,48 @@ func TestAutoMergeBuildsGTOnlyInTheUpstreamRepository(t *testing.T) {
 	}
 }
 
-// Dependabot leaves the rendered workflow alone: gt owns its action pins, and a
-// bump landed there is drift `gt repo check` reports.
-func TestDependabotExcludesTheAutoMergeWorkflow(t *testing.T) {
+// Dependabot leaves the managed workflows alone: gt owns what they pin, and a
+// bump landed there is drift `gt repo check` reports. The scaffolded stages are
+// the repository's own, so they get their bumps.
+func TestDependabotExcludesTheManagedWorkflows(t *testing.T) {
 	spec := repospec.Default()
-	spec.DependabotAutoMerge.Enabled = true
-	spec.GTBotApp = &repospec.GTBotApp{}
-	spec.Dependabot = []repospec.DependabotEntry{
-		{Ecosystem: "github-actions", Directory: "/"},
-		{Ecosystem: "gomod", Directory: "/"},
-	}
-	files := renderMap(t, testInput(spec))
-	var cfg struct {
-		Updates []struct {
-			Ecosystem    string   `yaml:"package-ecosystem"`
-			ExcludePaths []string `yaml:"exclude-paths"`
-		} `yaml:"updates"`
-	}
-	if err := yaml.Unmarshal(files[".github/dependabot.yml"], &cfg); err != nil {
-		t.Fatalf("unmarshal dependabot.yml: %v", err)
-	}
-	for _, u := range cfg.Updates {
-		switch u.Ecosystem {
-		case "github-actions":
-			if len(u.ExcludePaths) != 1 || u.ExcludePaths[0] != autoMergePath {
-				t.Errorf("github-actions exclude-paths = %v, want [%s]", u.ExcludePaths, autoMergePath)
-			}
-		default:
-			if len(u.ExcludePaths) != 0 {
-				t.Errorf("%s excludes %v", u.Ecosystem, u.ExcludePaths)
-			}
-		}
-	}
-
-	// An entry rooted at the workflow directory scans the same file.
-	spec.Dependabot = []repospec.DependabotEntry{{Ecosystem: "github-actions", Directory: "/.github/workflows"}}
-	files = renderMap(t, testInput(spec))
-	if err := yaml.Unmarshal(files[".github/dependabot.yml"], &cfg); err != nil {
-		t.Fatalf("unmarshal dependabot.yml: %v", err)
-	}
-	if got := cfg.Updates[0].ExcludePaths; len(got) != 1 || got[0] != autoMergePath {
-		t.Errorf("workflow-directory entry exclude-paths = %v, want [%s]", got, autoMergePath)
-	}
-
-	spec.Dependabot = []repospec.DependabotEntry{{Ecosystem: "github-actions", Directory: "/"}}
+	spec.Pipeline.CI.Enabled = true
+	spec.Pipeline.CD.Enabled = true
+	spec.Lydite.Enabled = true
 	spec.DependabotAutoMerge.Enabled = false
-	files = renderMap(t, testInput(spec))
-	if strings.Contains(string(files[".github/dependabot.yml"]), "exclude-paths") {
-		t.Error("exclude-paths rendered although no auto-merge workflow is")
+	managed := []string{
+		".github/workflows/cd-orchestration.yml",
+		".github/workflows/ci-orchestration.yml",
+		".github/workflows/gt-lydite-clearance.yml",
+		".github/workflows/gt-sync.yml",
+	}
+	for _, tc := range []struct {
+		name, ecosystem, directory string
+		autoMerge                  bool
+		want                       []string
+	}{
+		{"the root", "github-actions", "/", false, managed},
+		{"the workflow directory", "github-actions", "/.github/workflows", false, managed},
+		{"with auto-merge", "github-actions", "/", true, []string{managed[0], managed[1], autoMergePath, managed[2], managed[3]}},
+		{"a directory without workflows", "github-actions", "/tools/action", false, nil},
+		{"another ecosystem", "gomod", "/", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec.DependabotAutoMerge.Enabled = tc.autoMerge
+			spec.GTBotApp = &repospec.GTBotApp{}
+			spec.Dependabot = []repospec.DependabotEntry{{Ecosystem: tc.ecosystem, Directory: tc.directory}}
+			var cfg struct {
+				Updates []struct {
+					ExcludePaths []string `yaml:"exclude-paths"`
+				} `yaml:"updates"`
+			}
+			if err := yaml.Unmarshal(renderMap(t, testInput(spec))[".github/dependabot.yml"], &cfg); err != nil {
+				t.Fatalf("unmarshal dependabot.yml: %v", err)
+			}
+			if got := cfg.Updates[0].ExcludePaths; !slices.Equal(got, tc.want) {
+				t.Errorf("exclude-paths = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
