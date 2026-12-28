@@ -79,15 +79,34 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 	if err := ValidateFolder(folder); err != nil {
 		return err
 	}
-	if _, err := os.Stat(folder); err == nil {
-		return fmt.Errorf("folder %q already exists", folder)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat folder %s: %w", folder, err)
+	folder = filepath.Clean(folder) // the parent of "foo/" is "foo" itself
+	// #nosec G301 -- a clone holds checked-out source; 0750 would break tooling run under another account.
+	if err := os.MkdirAll(filepath.Dir(folder), 0o755); err != nil {
+		return fmt.Errorf("create the parent of %s: %w", folder, err)
 	}
+	// Mkdir, and not a check first: of two clones into one folder only one
+	// creates it, so the removal below never takes the other one's.
+	// #nosec G301 -- as above.
+	if err := os.Mkdir(folder, 0o755); errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("folder %q already exists", folder)
+	} else if err != nil {
+		return fmt.Errorf("create folder %s: %w", folder, err)
+	}
+	// Until the download is complete the folder is worth nothing, and left
+	// behind it would stop a retry.
+	downloaded := false
+	defer func() {
+		if !downloaded {
+			_ = os.RemoveAll(folder)
+		}
+	}()
 
 	barePath := filepath.Join(folder, ".bare")
 	inv.Info("Cloning %s into %s...", repoURL, barePath)
-	if _, err := runner.Run(ctx, "", "clone", "--bare", repoURL, barePath); err != nil {
+	// --single-branch: a plain bare clone makes a local copy of every branch on
+	// origin. No fetch moves those, so each would hide the current branch under
+	// refs/remotes/origin, which the fetch below fills for all of them.
+	if _, err := runner.Run(ctx, "", "clone", "--bare", "--single-branch", repoURL, barePath); err != nil {
 		return err
 	}
 
@@ -99,13 +118,16 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 	commands := [][]string{
 		{"--git-dir=.bare", "config", "core.bare", "false"},
 		{"--git-dir=.bare", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"},
-		{"--git-dir=.bare", "fetch", "origin"},
+		// --tags: a fetch follows only the tags on a branch it fetches.
+		// --force: without it, a tag that moved since the clone is an error.
+		{"--git-dir=.bare", "fetch", "--tags", "--force", "origin"},
 	}
 	for _, args := range commands {
 		if _, err := runner.Run(ctx, folder, args...); err != nil {
 			return err
 		}
 	}
+	downloaded = true
 
 	defaultBranch := "main"
 	if result, err := runner.Run(ctx, folder, "--git-dir=.bare", "remote", "show", "origin"); err == nil {
@@ -117,7 +139,9 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 	}
 	inv.Info("Default branch: %s", defaultBranch)
 
-	if result, err := runner.Run(ctx, folder, "--git-dir=.bare", "rev-parse", "refs/heads/"+defaultBranch); err == nil {
+	// Detached, because git refuses to check out in a worktree the branch HEAD
+	// names. HEAD itself is read, since defaultBranch can be a guess.
+	if result, err := runner.Run(ctx, folder, "--git-dir=.bare", "rev-parse", "--verify", "HEAD"); err == nil {
 		commit := strings.TrimSpace(result.Stdout)
 		if commit != "" {
 			if _, err := runner.Run(ctx, folder, "--git-dir=.bare", "update-ref", "--no-deref", "HEAD", commit); err != nil {
@@ -128,7 +152,8 @@ func Run(ctx context.Context, runner git.Runner, inv *spec.Invocation, cfg confi
 
 	inv.Info("Creating %s worktree...", defaultBranch)
 	if _, err := runner.Run(ctx, folder, "--git-dir=.bare", "worktree", "add", defaultBranch, defaultBranch); err != nil {
-		return err
+		return fmt.Errorf("the repository was downloaded to %q, but creating its %s worktree failed "+
+			"(delete the folder to clone again): %w", folder, defaultBranch, err)
 	}
 
 	for _, typ := range cfg.WorktreeTypes {
