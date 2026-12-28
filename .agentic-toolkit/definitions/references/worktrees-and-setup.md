@@ -45,6 +45,26 @@ The default-branch worktree is never touched by `wt list`/`wt nuke` **only
 because it lives outside `cfg.WorktreeTypes`** — no code protects it by name.
 Adding the default branch to the type list would make `nuke` delete it.
 
+## Removing a worktree
+
+`wt rm`, `wt nuke` and `scratch --delete` all decide through `inspect` in
+`internal/worktree/inspect.go` whether a removal loses something. Do not rely on
+the refusal of `git worktree remove` for that. It looks at uncommitted changes
+and submodules alone, and it follows the user's `status.showUntrackedFiles`. A
+new way to lose work belongs in `inspect`, not in one command.
+
+- `removeAsking` works out every loss, the branch's included, before it removes
+  anything, and asks once. A question after the removal comes too late.
+- A lock holds even with `--force`, and `nestedWorktrees` looks for one below the
+  worktree too, because git does not. gt never passes git a second `--force`.
+- gt runs no git inside a submodule. A branch can put files at its path that git
+  takes for a repository with a configuration of its own, `core.fsmonitor`
+  included (`git.ExecRunner` rules that out, from git 2.38 on), and only the remote knows which commits were fetched by hash or by a
+  tag. So a submodule is always asked about.
+- The branch to delete is read from the worktree's `HEAD`, not from the
+  directory name. `.bare`'s own `HEAD` is detached and does not name the default
+  branch.
+
 ## The scratch worktree
 
 `<root>/scratch` is the one worktree for work that belongs on no branch.
@@ -61,7 +81,7 @@ state. `--reset` switches a detached scratch to `origin/<default>`, and a
 scratch that is on a branch is reset from a branch chosen at a prompt and ends
 detached there, with the local branch left untouched.
 `--branch` creates it on a new branch chosen at a prompt instead of detached.
-`--delete` removes it and a `scratch` branch. `--no-setup` and `--yes` apply to
+`--delete` removes it, and the branch it is on when that is `scratch`. `--no-setup` and `--yes` apply to
 the setup templates run in the new worktree (`setup.RunInNewWorktree`).
 
 `nuke` never collects it, since `scratch` is outside `cfg.WorktreeTypes`;

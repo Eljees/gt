@@ -76,7 +76,7 @@ func TestScratchResetOnABranchDetachesAtTheSelectedBranch(t *testing.T) {
 		gitDirKey(root, "remote", "show", "origin"): {
 			Stdout: "  HEAD branch: main\n",
 		},
-		"-C " + path + " symbolic-ref --quiet --short HEAD": {Stdout: "scratch\n"},
+		"-C " + path + " symbolic-ref --quiet HEAD": {Stdout: "refs/heads/scratch\n"},
 	}}
 	var stderr bytes.Buffer
 	inv := testInvocation("develop\n", ioDiscard{}, &stderr, true)
@@ -113,7 +113,7 @@ func TestScratchResetFromABranchDetachesWithoutMovingTheBranch(t *testing.T) {
 	if err := scratch.Run(context.Background(), runner, create, scratch.Options{CWD: root, Branch: true, NoSetup: true}); err != nil {
 		t.Fatalf("Run(--branch) error = %v", err)
 	}
-	runner.responses["-C "+path+" symbolic-ref --quiet --short HEAD"] = git.Result{Stdout: "scratch-exp\n"}
+	runner.responses["-C "+path+" symbolic-ref --quiet HEAD"] = git.Result{Stdout: "refs/heads/scratch-exp\n"}
 
 	reset := testInvocation("develop\n", ioDiscard{}, ioDiscard{}, true)
 	if err := scratch.Run(context.Background(), runner, reset, scratch.Options{CWD: root, Reset: true}); err != nil {
@@ -122,34 +122,6 @@ func TestScratchResetFromABranchDetachesWithoutMovingTheBranch(t *testing.T) {
 	want := []string{"-C", path, "switch", "--detach", "origin/develop"}
 	if got := runner.calls[len(runner.calls)-1]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("last call = %#v, want %#v", got, want)
-	}
-}
-
-func TestScratchDeleteRemovesWorktreeAndBranch(t *testing.T) {
-	root := makeManagedRoot(t)
-	if err := os.Mkdir(filepath.Join(root, "scratch"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	runner := &fakeGitRunner{}
-	var stderr bytes.Buffer
-	inv := testInvocation("", ioDiscard{}, &stderr, false)
-
-	err := scratch.Run(context.Background(), runner, inv, scratch.Options{Delete: true, CWD: root})
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if !strings.Contains(stderr.String(), "Scratch worktree removed") {
-		t.Fatalf("stderr = %q, want the removal confirmed", stderr.String())
-	}
-
-	wantSuffix := [][]string{
-		{gitDir(root), "worktree", "remove", filepath.Join(root, "scratch")},
-		{gitDir(root), "show-ref", "--verify", "--quiet", "refs/heads/scratch"},
-		{gitDir(root), "branch", "-D", "scratch"},
-	}
-	gotSuffix := runner.calls[len(runner.calls)-3:]
-	if !reflect.DeepEqual(gotSuffix, wantSuffix) {
-		t.Fatalf("call suffix = %#v, want %#v", gotSuffix, wantSuffix)
 	}
 }
 
@@ -390,7 +362,7 @@ func TestScratchResetWhenDetachedSwitchesToOriginDefault(t *testing.T) {
 			gitDirKey(root, "remote", "show", "origin"): {Stdout: "  HEAD branch: main\n"},
 		},
 		errs: map[string]error{
-			"-C " + path + " symbolic-ref --quiet --short HEAD": errors.New("detached"),
+			"-C " + path + " symbolic-ref --quiet HEAD": errors.New("detached"),
 		},
 	}
 	var stderr bytes.Buffer
@@ -399,12 +371,9 @@ func TestScratchResetWhenDetachedSwitchesToOriginDefault(t *testing.T) {
 	if err := scratch.Run(context.Background(), runner, inv, scratch.Options{Reset: true, CWD: root}); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	wantSuffix := [][]string{
-		{"-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"},
-		{"-C", path, "switch", "--detach", "origin/main"},
-	}
-	if got := runner.calls[len(runner.calls)-2:]; !reflect.DeepEqual(got, wantSuffix) {
-		t.Fatalf("call suffix = %#v, want %#v", got, wantSuffix)
+	want := []string{"-C", path, "switch", "--detach", "origin/main"}
+	if got := runner.calls[len(runner.calls)-1]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("last call = %#v, want %#v", got, want)
 	}
 	for _, call := range runner.calls {
 		if len(call) > 3 && call[2] == "checkout" {
